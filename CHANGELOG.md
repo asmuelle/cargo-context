@@ -6,12 +6,26 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [0.5.0] - 2026-05-21
 
+Release-infrastructure release: no library, CLI, or MCP feature changes.
+
 ### Added
 
-- Programmatic local-first LLM client configuration defaults and interactive unified diff confirmation gates.
-- Failure Context Envelope (FCE) engine for stateful retry pipelines.
-- Standard LSP wait-for-indexing optimizations and sub-second SLO warm-cache call-graph resolution.
-- AST-guided markdown section and narrative example comment doc slicing with transactional rollback guarantees.
+- Manual `workflow_dispatch` release runs now accept an existing tag
+  (`release_tag` input), so verification, asset packaging, and crates.io
+  publishing can be re-run for an already-tagged release without pushing a
+  new tag.
+
+### Changed
+
+- Bumped the workspace package version and the `cargo-context-core` /
+  `cargo-context-scrub` sub-crate dependency baselines to 0.5.0.
+
+### Fixed
+
+- Hardened crates.io publish recovery: registry availability checks now retry
+  transient failures instead of failing the release job outright.
+- The publish job exits cleanly with a clear message when
+  `CARGO_REGISTRY_TOKEN` is not configured, rather than failing mid-release.
 
 ## [0.4.1] - 2026-05-02
 

@@ -3,7 +3,8 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use cargo_context_core::{
-    Finding, PackBuilder, PackOptions, Preset, ProjectConfig, Tokenizer, impact as impact_mod,
+    Finding, Format, Pack, PackBuilder, PackOptions, Preset, ProjectConfig, Tokenizer,
+    impact as impact_mod,
     scrub::{ScrubConfig, Scrubber},
 };
 use clap::Parser;
@@ -12,11 +13,7 @@ mod args;
 use args::{Args, Command};
 
 fn main() -> Result<()> {
-    let mut argv: Vec<String> = std::env::args().collect();
-    if argv.get(1).map(|s| s.as_str()) == Some("context") {
-        argv.remove(1);
-    }
-    let args = Args::parse_from(argv);
+    let args = parse_cli_args();
 
     if let Some(Command::Scrub(ref scrub_args)) = args.cmd {
         if scrub_args.check {
@@ -25,12 +22,37 @@ fn main() -> Result<()> {
         bail!("`cargo-context scrub` requires a subcommand flag (--check)");
     }
 
+    let options = resolve_options(&args)?;
+    let format = options.format;
+    let pack = PackBuilder::from_options(options).build()?;
+    emit_pack(&args, &pack, format)
+}
+
+/// Parse argv, tolerating invocation as a `cargo context` subcommand.
+fn parse_cli_args() -> Args {
+    let mut argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(|s| s.as_str()) == Some("context") {
+        argv.remove(1);
+    }
+    Args::parse_from(argv)
+}
+
+/// Build the final [`PackOptions`]: project config defaults layered with CLI
+/// flag overrides, then stdin/file-driven inputs.
+fn resolve_options(args: &Args) -> Result<PackOptions> {
     let root = args.root.clone().unwrap_or(std::env::current_dir()?);
     let config = load_pack_config(&root, args.config.as_deref())?;
     let mut options = resolve_pack_options(config.as_ref(), args.profile.as_deref())?;
     options.project_root = Some(root);
+    apply_cli_overrides(args, &mut options)?;
+    resolve_inputs(args, &mut options)?;
+    Ok(options)
+}
 
-    let scrub = if args.no_scrub {
+/// Apply direct flag overrides (scrub, preset, budget, tokenizer, format,
+/// macro expansion) on top of the resolved config defaults.
+fn apply_cli_overrides(args: &Args, options: &mut PackOptions) -> Result<()> {
+    options.scrub = if args.no_scrub {
         if !args.i_know_what_im_doing {
             bail!("--no-scrub requires --i-know-what-im-doing");
         }
@@ -38,7 +60,6 @@ fn main() -> Result<()> {
     } else {
         true
     };
-    options.scrub = scrub;
 
     if args.fix {
         options.preset = Preset::Fix;
@@ -56,8 +77,10 @@ fn main() -> Result<()> {
     if let Some(strategy) = args.budget_strategy {
         options.budget.strategy = strategy.into();
     }
-    options.tokenizer = match args.hf_llama3_vocab {
-        Some(path) => Tokenizer::HfLlama3 { vocab_path: path },
+    options.tokenizer = match &args.hf_llama3_vocab {
+        Some(path) => Tokenizer::HfLlama3 {
+            vocab_path: path.clone(),
+        },
         None => args
             .tokenizer
             .map(Into::into)
@@ -69,7 +92,12 @@ fn main() -> Result<()> {
     if let Some(expand_macros) = args.expand_macros {
         options.expand_mode = expand_macros.into();
     }
+    Ok(())
+}
 
+/// Resolve scoped inputs: `--files-from` lists, `--impact-scope` envelopes,
+/// path filters, diff range, and a piped stdin prompt.
+fn resolve_inputs(args: &Args, options: &mut PackOptions) -> Result<()> {
     if let Some(c) = args.min_confidence
         && !(0.0..=1.0).contains(&c)
     {
@@ -80,45 +108,17 @@ fn main() -> Result<()> {
     let impact_uses_stdin = args.impact_scope.as_deref() == Some("-");
     let stdin_claimed = files_from_uses_stdin || impact_uses_stdin;
 
-    let files_from_paths: Vec<PathBuf> = match args.files_from.as_deref() {
-        None => Vec::new(),
-        Some("-") => {
-            let mut buf = String::new();
-            std::io::stdin().lock().read_to_string(&mut buf)?;
-            parse_files_list(&buf)
-        }
-        Some(path) => {
-            let raw = std::fs::read_to_string(path)
-                .map_err(|e| anyhow::anyhow!("failed to read --files-from {path}: {e}"))?;
-            parse_files_list(&raw)
-        }
-    };
-
-    let impact_findings: Vec<Finding> = match args.impact_scope.as_deref() {
-        None => Vec::new(),
-        Some("-") => {
-            let mut buf = String::new();
-            std::io::stdin().lock().read_to_string(&mut buf)?;
-            let parsed = impact_mod::parse_envelope(&buf)
-                .map_err(|e| anyhow::anyhow!("failed to parse --impact-scope JSON: {e}"))?;
-            impact_mod::filter_and_sort(parsed, args.min_confidence, &args.exclude_ids)
-        }
-        Some(path) => {
-            let raw = std::fs::read_to_string(path)
-                .map_err(|e| anyhow::anyhow!("failed to read --impact-scope {path}: {e}"))?;
-            let parsed = impact_mod::parse_envelope(&raw)
-                .map_err(|e| anyhow::anyhow!("failed to parse --impact-scope JSON: {e}"))?;
-            impact_mod::filter_and_sort(parsed, args.min_confidence, &args.exclude_ids)
-        }
-    };
-
-    options.files_from = files_from_paths;
-    options.impact_findings = impact_findings;
+    options.files_from = resolve_files_from(args.files_from.as_deref())?;
+    options.impact_findings = resolve_impact_findings(args)?;
     options.impact_per_finding = args.per_finding;
-    options.include_paths.extend(args.include_paths);
-    options.exclude_paths.extend(args.exclude_paths);
-    if let Some(range) = args.diff {
-        options.diff_range = Some(range);
+    options
+        .include_paths
+        .extend(args.include_paths.iter().cloned());
+    options
+        .exclude_paths
+        .extend(args.exclude_paths.iter().cloned());
+    if let Some(range) = &args.diff {
+        options.diff_range = Some(range.clone());
     }
 
     if !stdin_claimed {
@@ -132,10 +132,48 @@ fn main() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
 
-    let format = options.format;
-    let pack = PackBuilder::from_options(options).build()?;
+fn resolve_files_from(files_from: Option<&str>) -> Result<Vec<PathBuf>> {
+    match files_from {
+        None => Ok(Vec::new()),
+        Some("-") => {
+            let mut buf = String::new();
+            std::io::stdin().lock().read_to_string(&mut buf)?;
+            Ok(parse_files_list(&buf))
+        }
+        Some(path) => {
+            let raw = std::fs::read_to_string(path)
+                .map_err(|e| anyhow::anyhow!("failed to read --files-from {path}: {e}"))?;
+            Ok(parse_files_list(&raw))
+        }
+    }
+}
 
+fn resolve_impact_findings(args: &Args) -> Result<Vec<Finding>> {
+    let raw = match args.impact_scope.as_deref() {
+        None => return Ok(Vec::new()),
+        Some("-") => {
+            let mut buf = String::new();
+            std::io::stdin().lock().read_to_string(&mut buf)?;
+            buf
+        }
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("failed to read --impact-scope {path}: {e}"))?,
+    };
+    let parsed = impact_mod::parse_envelope(&raw)
+        .map_err(|e| anyhow::anyhow!("failed to parse --impact-scope JSON: {e}"))?;
+    Ok(impact_mod::filter_and_sort(
+        parsed,
+        args.min_confidence,
+        &args.exclude_ids,
+    ))
+}
+
+/// Print the rendered pack, optionally report scrub activity, and enforce
+/// `--strict-scrub`.
+fn emit_pack(args: &Args, pack: &Pack, format: Format) -> Result<()> {
     if args.scrub_report {
         eprintln!("[scrub] {}", pack.scrub.summary());
     }

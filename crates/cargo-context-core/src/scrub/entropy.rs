@@ -184,6 +184,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_config_compiles_without_panic() {
+        // `EntropyConfig::default()` compiles the built-in context-key regex
+        // via `.expect("defaults must compile")`; guard against a default key
+        // list change turning that into a runtime panic.
+        let cfg = EntropyConfig::default();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.min_length, default_min_length());
+        assert_eq!(cfg.threshold, default_threshold());
+    }
+
+    #[test]
     fn entropy_of_random_text_is_high() {
         let random_like = "aB3xK9mP7qR4vN2wZ8sT5uY1";
         let h = shannon_entropy(random_like);
